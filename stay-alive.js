@@ -66,6 +66,16 @@ const CFG = {
   navTimeoutMs: int('NAV_TIMEOUT_MS', 45000),
   attemptTimeoutMs: int('ATTEMPT_TIMEOUT_MS', 120000), // abort a stuck attempt after this
 
+  // reCAPTCHA score hardening -------------------------------------------------
+  // Persist the browser profile (cookies incl. _GRECAPTCHA) across runs so the
+  // backend sees a returning visitor, and do a short human-like warmup before
+  // minting the token. Both raise the Enterprise score and cut "Invalid press".
+  persistProfile: bool('PERSIST_PROFILE', true),
+  warmup:         bool('WARMUP', true),
+  warmupDwellMs:  int('WARMUP_DWELL_MS', 2200),
+  // Profile dir holds live Tontine session cookies — sensitive. Defaults onto
+  // the /data volume (next to state.json), never the repo/image.
+
   // Health / status feed (for Unraid health badge + Homarr/Homepage) ---------
   healthPort:    int('HEALTH_PORT', 8080),       // serves /health and /status
   healthStaleMs: int('HEALTH_STALE_MS', 120000), // /health is 503 if no heartbeat within this
@@ -303,28 +313,63 @@ function startHealthServer() {
 // ---------------------------------------------------------------------------
 // The attempt: drive a headless browser through login -> captcha -> stayAlive
 // ---------------------------------------------------------------------------
-async function launchBrowser() {
+function profileDir() {
+  return process.env.PROFILE_DIR || path.join(path.dirname(CFG.statePath), 'pw-profile');
+}
+
+const LAUNCH_ARGS = ['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'];
+const CONTEXT_OPTS = { userAgent: CFG.userAgent, viewport: { width: 390, height: 844 }, locale: 'en-US' };
+
+// Returns { context, close }. With persistProfile (default) the browser profile
+// lives on the /data volume, so cookies (incl. _GRECAPTCHA) carry across runs and
+// reCAPTCHA sees a returning visitor. Falls back to a fresh context otherwise.
+async function launchSession() {
   let lastErr;
   for (let i = 1; i <= 3; i++) {
     try {
-      return await chromium.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-      });
+      if (CFG.persistProfile) {
+        const dir = profileDir();
+        fs.mkdirSync(dir, { recursive: true });
+        const context = await chromium.launchPersistentContext(dir, { headless: true, args: LAUNCH_ARGS, ...CONTEXT_OPTS });
+        return { context, close: () => context.close() };
+      }
+      const browser = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+      const context = await browser.newContext(CONTEXT_OPTS);
+      return { context, close: () => browser.close() };
     } catch (e) {
       lastErr = e;
       log('error', `chromium launch ${i}/3 failed: ${e && e.message || e}`);
+      // a crashed prior run can leave a stale lock that blocks the persistent profile
+      if (CFG.persistProfile) { try { fs.rmSync(path.join(profileDir(), 'SingletonLock'), { force: true }); } catch {} }
       if (i < 3) await sleep(2000 * i);
     }
   }
   throw lastErr;
 }
 
-async function runAttempt() {
-  const browser = await launchBrowser();
+// Short human-like activity so reCAPTCHA Enterprise observes real interaction
+// before execute() is called. Non-fatal if anything throws.
+async function humanWarmup(page) {
+  if (!CFG.warmup) return;
   try {
-    const ctx = await browser.newContext({ userAgent: CFG.userAgent, viewport: { width: 390, height: 844 }, locale: 'en-US' });
-    const page = await ctx.newPage();
+    const w = 390, h = 844;
+    for (let i = 0; i < 4; i++) {
+      await page.mouse.move(40 + Math.random() * (w - 80), 90 + Math.random() * (h - 260), { steps: 5 + Math.floor(Math.random() * 6) });
+      await page.waitForTimeout(140 + Math.random() * 280);
+    }
+    await page.mouse.wheel(0, 140 + Math.random() * 220);
+    await page.waitForTimeout(350 + Math.random() * 350);
+    await page.mouse.wheel(0, -(70 + Math.random() * 140));
+    await page.waitForTimeout(CFG.warmupDwellMs);
+  } catch (e) {
+    log('error', 'warmup (non-fatal): ' + (e && e.message || e));
+  }
+}
+
+async function runAttempt() {
+  const session = await launchSession();
+  try {
+    const page = session.context.pages()[0] || await session.context.newPage();
     await page.goto('https://tontine.cash/', { waitUntil: 'domcontentloaded', timeout: CFG.navTimeoutMs });
     await page.waitForFunction(() => window.grecaptcha && window.grecaptcha.enterprise, null, { timeout: CFG.navTimeoutMs }).catch(() => {});
 
@@ -371,6 +416,9 @@ async function runAttempt() {
     result.isSafe = isSafe;
     if (isSafe === true) { result.alreadyDone = true; return result; }
 
+    // warm up the session so the captcha token scores like a human, not a bot
+    await humanWarmup(page);
+
     // 3) mint captcha + call stayAlive with the freshest localStorage token
     const sa = await page.evaluate(async ({ apiBase, siteKey }) => {
       const out = {};
@@ -405,7 +453,7 @@ async function runAttempt() {
     }
     return result;
   } finally {
-    await browser.close().catch(() => {});
+    await session.close().catch(() => {});
   }
 }
 

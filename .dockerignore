@@ -2,6 +2,7 @@
 .github
 data
 node_modules
+pw-profile
 .env
 *.md
 docker-compose.yml
@@ -9,3 +10,4 @@ compose.unraid.yml
 compose.ghcr.yml
 tontine-stayalive*.xml
 entrypoint.sh
+icons

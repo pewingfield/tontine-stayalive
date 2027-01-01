@@ -1,3 +1,5 @@
 .env
 data/
 node_modules/
+pw-profile/
+_archive/
